@@ -1,0 +1,352 @@
+# GitHub Actions 编译脚本 —— Remote_Control
+#
+# 用法：
+#  1. 把本文件放到仓库的 .github/workflows/build.yml（**不要**塞进 zip，GitHub 不读压缩包里的 workflow）
+#  2. 把 Remote_Control.zip 放到仓库根目录（zip 内还套一层 Remote_Control/ 文件夹）
+#  3. push 后自动触发；也可在 Actions 页手动 "Run workflow"，用 zip_path 指定压缩包路径
+#
+# 流程：prepare 先 unzip 并自动定位那一层文件夹 -> 后续 job 通过 artifact 复用解压结果
+#       python  = 参考实现单测 + 语法 + JSON 校验
+#       dotnet  = Windows 端四个工程编译 -> self-contained 发布 -> Inno Setup 打成安装包
+#       android = Gradle 8.9 + JDK 17 编译 Debug APK（不依赖 gradle-wrapper.jar）
+#
+# 三端产物：windows-installers（控制端 / 被控端两个 setup.exe）、android-debug-apk（Android 控制端）
+# Windows 侧不再交付免安装的散文件 exe，publish 目录仅作为打包输入。
+
+name: Build Remote_Control
+
+on:
+  push:
+    paths:
+      - 'Remote_Control.zip'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'Remote_Control.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: '压缩包在仓库中的路径'
+        required: false
+        default: 'Remote_Control.zip'
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  PYTHON_VERSION: '3.12'
+
+jobs:
+  # ---------------------------------------------------------------- 1. 解压
+  prepare:
+    name: 解压 Remote_Control.zip
+    runs-on: ubuntu-latest
+    outputs:
+      src: ${{ steps.unzip.outputs.src }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: 定位并解压压缩包
+        id: unzip
+        shell: bash
+        env:
+          ZIP_INPUT: ${{ inputs.zip_path }}
+        run: |
+          set -euo pipefail
+          ZIP="${ZIP_INPUT:-Remote_Control.zip}"
+          if [[ ! -f "$ZIP" ]]; then
+            ZIP="$(find . -maxdepth 3 -type f -name 'Remote_Control.zip' | head -n 1)"
+          fi
+          if [[ -z "${ZIP:-}" || ! -f "$ZIP" ]]; then
+            echo "::error::未找到 Remote_Control.zip，请把压缩包放到仓库根目录"
+            exit 1
+          fi
+          echo "压缩包: $ZIP ($(du -h "$ZIP" | cut -f1))"
+
+          rm -rf unpacked
+          mkdir -p unpacked
+          unzip -q -o "$ZIP" -d unpacked
+
+          # zip 里还套了一层文件夹，自动定位唯一顶层目录，不写死文件夹名
+          TOP="$(find unpacked -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          if [[ -z "${TOP:-}" ]]; then
+            echo "::error::解压后没有顶层文件夹"
+            exit 1
+          fi
+          echo "解压得到: $TOP"
+          for d in core tests windows/src windows/installer windows/icons assets android protocol docs; do
+            if [[ ! -e "$TOP/$d" ]]; then
+              echo "::error::缺少目录 $TOP/$d，压缩包内容不符合预期"
+              exit 1
+            fi
+          done
+          # 图标资源：三个 exe 的 ApplicationIcon、Inno SetupIconFile、Android mipmap 全依赖它们
+          for f in assets/dv_icon.svg assets/dv_icon_1024.png windows/icons/dv.ico \
+                   windows/src/LanControl.Core/UiTheme.cs \
+                   android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png; do
+            if [[ ! -f "$TOP/$f" ]]; then
+              echo "::error::缺少图标资源 $TOP/$f"
+              exit 1
+            fi
+          done
+          echo "图标资源齐全"
+
+          echo "src=$TOP" >> "$GITHUB_OUTPUT"
+          echo "---- README 摘要 ----"
+          head -n 12 "$TOP/README.md"
+
+      - name: 上传解压后的源码
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-tree
+          path: ${{ steps.unzip.outputs.src }}/
+          include-hidden-files: true
+          retention-days: 1
+
+  # ------------------------------------------------- 2. Python 参考实现校验
+  python:
+    name: 参考实现校验
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-tree
+          path: Remote_Control
+
+      - name: 安装依赖
+        run: python -m pip install --upgrade pip "cryptography>=42"
+
+      - name: 语法检查
+        working-directory: Remote_Control
+        run: python -m compileall -q core tests
+
+      - name: 单元测试
+        working-directory: Remote_Control
+        run: python -m unittest discover -s tests -v
+
+      - name: CLI 与 JSON 校验
+        working-directory: Remote_Control
+        run: |
+          python -m core.cli --help
+          python - <<'PY'
+          import json
+          for p in ('protocol/schema.json', 'docs/policy.example.json'):
+              json.load(open(p, encoding='utf-8'))
+              print('OK', p)
+          PY
+
+  # --------------------------------------------------- 3. Windows 端 .NET 编译
+  dotnet:
+    name: 编译 Windows 端
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-tree
+          path: Remote_Control
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: 还原并编译四个工程
+        working-directory: Remote_Control/windows/src
+        shell: pwsh
+        run: |
+          $projects = @(
+            'LanControl.Core/LanControl.Core.csproj',
+            'LanControl.Service/LanControl.Service.csproj',
+            'LanControl.Agent/LanControl.Agent.csproj',
+            'LanControl.Control/LanControl.Control.csproj'
+          )
+          # 不在第一个失败处中断：把四个工程全部编完，一次日志给出所有 C# 错误
+          $failed = @()
+          foreach ($p in $projects) {
+            Write-Host "== restore $p =="
+            dotnet restore $p
+            if ($LASTEXITCODE -ne 0) { $failed += "restore: $p"; continue }
+            Write-Host "== build $p =="
+            dotnet build $p -c Release --no-restore
+            if ($LASTEXITCODE -ne 0) { $failed += "build: $p" }
+          }
+          if ($failed.Count -gt 0) {
+            foreach ($f in $failed) { Write-Host "##[error]$f" }
+            throw "共 $($failed.Count) 个工程失败，具体编译错误见上方 dotnet 输出"
+          }
+
+      # publish 只作为打包输入，不作为交付物上传；最终交付的是 setup.exe 安装包
+      - name: 发布三端 exe（安装包输入）
+        working-directory: Remote_Control/windows/src
+        shell: pwsh
+        run: |
+          # 全部 self-contained 单文件发布：装完即可运行，目标机无需预装 .NET 8 Desktop Runtime
+          # 相对 windows/src 向上三级即为工作区根
+          $common = @('-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true')
+          $targets = @(
+            @{ P = 'LanControl.Control/LanControl.Control.csproj'; O = '../../../artifacts/publish/control' },
+            @{ P = 'LanControl.Service/LanControl.Service.csproj'; O = '../../../artifacts/publish/service' },
+            @{ P = 'LanControl.Agent/LanControl.Agent.csproj';     O = '../../../artifacts/publish/agent' }
+          )
+          $failed = @()
+          foreach ($t in $targets) {
+            Write-Host "== publish $($t.P) =="
+            dotnet publish $t.P @common -o $t.O
+            if ($LASTEXITCODE -ne 0) { $failed += $t.P }
+          }
+          if ($failed.Count -gt 0) {
+            foreach ($f in $failed) { Write-Host "##[error]publish 失败: $f" }
+            throw "publish 失败，无法打包"
+          }
+          Get-ChildItem ../../../artifacts/publish -Recurse -File |
+            Sort-Object FullName | Select-Object -First 20 FullName, Length
+
+      - name: 编译 Windows 安装包（Inno Setup）
+        working-directory: Remote_Control/windows/installer
+        shell: pwsh
+        run: |
+          $ws = "${{ github.workspace }}"
+          # windows-latest 镜像通常预装 Inno Setup 6；没有则用 choco 兜底
+          $pf = [Environment]::GetFolderPath('ProgramFilesX86')
+          $iscc = Join-Path $pf 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            Write-Host "ISCC.exe 未预装，尝试 choco install innosetup"
+            choco install innosetup -y --no-progress
+            $iscc = Join-Path $pf 'Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe 未找到，无法编译安装包" }
+          Write-Host "ISCC: $iscc"
+          $lang = Join-Path $pf 'Inno Setup 6\Languages\ChineseSimplified.isl'
+          if (Test-Path $lang) { Write-Host "简体中文语言包: $lang" }
+          else {
+            # 镜像若未自带中文语言包：回落 Default.isl 作为基底，
+            # [Messages] 段已把向导主要按钮与提示覆盖成中文，仍可正常打包
+            Write-Host "::warning::未找到简体中文语言包，回落默认语言基底（主要文本仍由 [Messages] 覆盖为中文）"
+            $utf8 = New-Object System.Text.UTF8Encoding($true)
+            foreach ($iss in @('LanControl.Client.iss', 'LanControl.Control.iss')) {
+              $t = [IO.File]::ReadAllText((Join-Path (Get-Location) $iss), $utf8)
+              $t = $t.TrimStart([char]0xFEFF).Replace('compiler:Languages\ChineseSimplified.isl', 'compiler:Default.isl')
+              [IO.File]::WriteAllText((Join-Path (Get-Location) $iss), $t, $utf8)
+            }
+          }
+
+          $pub = Join-Path $ws 'artifacts\publish'
+          $out = Join-Path $ws 'artifacts\installers'
+          New-Item -ItemType Directory -Force $out | Out-Null
+
+          # 被控端安装包：Uninstallable=no，不写 ARP 卸载项、不建任何快捷方式
+          & $iscc "/DServicePublish=$(Join-Path $pub 'service')" `
+                  "/DAgentPublish=$(Join-Path $pub 'agent')" `
+                  "/DOutDir=$out" "/O$out" "LanControl.Client.iss"
+          if ($LASTEXITCODE -ne 0) { throw "被控端安装包编译失败" }
+
+          # 控制端安装包：标准安装，桌面/开始菜单快捷方式 + 正常 ARP 卸载条目
+          & $iscc "/DControlPublish=$(Join-Path $pub 'control')" `
+                  "/DOutDir=$out" "/O$out" "LanControl.Control.iss"
+          if ($LASTEXITCODE -ne 0) { throw "控制端安装包编译失败" }
+
+          Get-ChildItem $out -Filter *.exe | ForEach-Object {
+            Write-Host ("{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB))
+          }
+          if ((Get-ChildItem $out -Filter *.exe).Count -ne 2) { throw "应生成 2 个安装包" }
+
+      - name: 上传 Windows 安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: artifacts/installers/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  # ------------------------------------------------ 4. Android 控制端编译
+  android:
+    name: 编译 Android 控制端
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-tree
+          path: Remote_Control
+
+      - name: 检查 Gradle 工程完整性
+        id: check
+        shell: bash
+        run: |
+          ready=true
+          for f in settings.gradle.kts build.gradle.kts gradle.properties \
+                   app/build.gradle.kts app/src/main/AndroidManifest.xml \
+                   app/src/main/res/values/themes.xml \
+                   app/src/main/res/values/strings.xml \
+                   app/src/main/res/values/colors.xml \
+                   app/src/main/res/values/arrays.xml \
+                   app/src/main/res/layout/activity_main.xml \
+                   app/src/main/res/layout/item_device.xml \
+                   app/src/main/res/layout/section_title.xml \
+                   app/src/main/res/layout/dialog_policy.xml \
+                   app/src/main/res/drawable/bg_header.xml \
+                   app/src/main/res/drawable/bg_card.xml \
+                   app/src/main/res/drawable/bg_card_selected.xml \
+                   app/src/main/res/drawable/bg_icon.xml \
+                   app/src/main/res/drawable/bg_hero.xml \
+                   app/src/main/res/drawable/bg_glass.xml \
+                   app/src/main/res/drawable/bg_chip.xml \
+                   app/src/main/res/drawable/bg_primary_btn.xml \
+                   app/src/main/res/drawable/bg_decor.xml \
+                   app/src/main/res/drawable/bg_status_chip.xml \
+                   app/src/main/res/drawable/bg_accent_bar.xml \
+                   app/src/main/res/mipmap-xxxhdpi/ic_launcher.png \
+                   app/src/main/java/com/android/remotecontrol/MainActivity.kt \
+                   app/src/main/java/com/android/remotecontrol/Protocol.kt \
+                   app/src/main/java/com/android/remotecontrol/Discovery.kt; do
+            if [[ ! -f "Remote_Control/android/$f" ]]; then
+              echo "缺少 android/$f"
+              ready=false
+            fi
+          done
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+
+      - name: 工程不完整时直接失败
+        if: steps.check.outputs.ready != 'true'
+        run: |
+          echo "::error::Android 工程文件缺失，无法编译 APK"
+          exit 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 不依赖二进制 gradle-wrapper.jar：直接由 CI 安装 Gradle 8.9 并加入 PATH
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: 确认 Gradle 版本
+        working-directory: Remote_Control/android
+        run: gradle --version
+
+      - name: 编译 Debug APK
+        working-directory: Remote_Control/android
+        run: gradle :app:assembleDebug --stacktrace --no-daemon
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-apk
+          path: Remote_Control/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
